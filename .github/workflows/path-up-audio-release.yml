@@ -1,0 +1,187 @@
+name: Path-UP Audio Preview 1.4.3
+on:
+  push:
+    branches: [release/audio-preview-1.4.3]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'zusto/QuickLook'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 250c3674368ad0a8baab3572c65194bc2998f271
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build exact application source
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git fetch --no-tags https://github.com/QL-Win/QuickLook.git refs/tags/4.6.0:refs/tags/4.6.0
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch upstream tag' }
+          if ((git describe --tags --abbrev=0 --exclude latest) -ne '4.6.0') { throw 'Unexpected source version' }
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Scripts\pack-build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Smoke test and package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $out = Join-Path $root 'Build\Release'
+          $plugin = Join-Path $out 'QuickLook.Plugin\QuickLook.Plugin.VideoViewer'
+          $names = @('QuickLook.Plugin.VideoViewer.dll','NAudio.Core.dll','NAudio.Wasapi.dll','QuickLook.WaveformWorker.exe')
+          if (Test-Path (Join-Path $plugin 'QuickLook.WaveformWorker.exe.config')) { $names += 'QuickLook.WaveformWorker.exe.config' }
+          foreach ($n in $names) { if (!(Test-Path (Join-Path $plugin $n) -PathType Leaf)) { throw "Missing $n" } }
+          # Generate a one-second PCM sine wave and verify all 240 decoder peaks.
+          $wav = Join-Path $env:RUNNER_TEMP 'path-up-test.wav'
+          $w = [IO.BinaryWriter]::new([IO.File]::Create($wav))
+          try {
+            $w.Write([Text.Encoding]::ASCII.GetBytes('RIFF'))
+            $w.Write([int]88236)
+            $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt '))
+            $w.Write([int]16)
+            $w.Write([int16]1)
+            $w.Write([int16]1)
+            $w.Write([int]44100)
+            $w.Write([int]88200)
+            $w.Write([int16]2)
+            $w.Write([int16]16)
+            $w.Write([Text.Encoding]::ASCII.GetBytes('data'))
+            $w.Write([int]88200)
+            for ($i=0; $i -lt 44100; $i++) { $w.Write([int16][Math]::Round(16384*[Math]::Sin(2*[Math]::PI*440*$i/44100))) }
+          } finally { $w.Dispose() }
+          $p = New-Object Diagnostics.Process
+          $p.StartInfo.FileName = Join-Path $plugin 'QuickLook.WaveformWorker.exe'
+          $p.StartInfo.Arguments = '"' + $wav + '"'
+          $p.StartInfo.WorkingDirectory = $plugin
+          $p.StartInfo.UseShellExecute = $false
+          $p.StartInfo.CreateNoWindow = $true
+          $p.StartInfo.RedirectStandardOutput = $true
+          if (!$p.Start()) { throw 'Worker start failed' }
+          try {
+            if (!$p.WaitForExit(10000)) { throw 'Worker timeout' }
+            if ($p.ExitCode -ne 0) { throw "Worker error $($p.ExitCode)" }
+            $r = [IO.BinaryReader]::new($p.StandardOutput.BaseStream)
+            try {
+              $max = 0.0
+              for ($i=0; $i -lt 240; $i++) {
+                $v = $r.ReadSingle()
+                if ([single]::IsNaN($v) -or [single]::IsInfinity($v) -or $v -lt 0 -or $v -gt 1) { throw 'Invalid peak' }
+                $max = [Math]::Max($max,[double]$v)
+              }
+              if ($r.BaseStream.ReadByte() -ne -1 -or $max -lt 0.45 -or $max -gt 0.55) { throw 'Invalid envelope' }
+            } finally { $r.Dispose() }
+          } finally {
+            try { if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() } }
+            finally { $p.Dispose(); Remove-Item $wav -Force -ErrorAction SilentlyContinue }
+          }
+          Copy-Item LICENSE-GPL.txt $out -Force
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/naudio/NAudio/v2.2.1/license.txt' -OutFile (Join-Path $out 'NAudio-LICENSE.txt')
+          @'
+          QuickLook 4.6.0 - Path-UP Audio Preview v1.4.3
+          Unofficial experimental build, not endorsed by QL-Win.
+          Source: https://github.com/zusto/QuickLook/tree/250c3674368ad0a8baab3572c65194bc2998f271
+          GPL-3.0; see LICENSE-GPL.txt and upstream notices.
+          NAudio 2.2.1: see NAudio-LICENSE.txt.
+          '@ | Set-Content (Join-Path $out 'PATH-UP-README.txt') -Encoding UTF8
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Scripts\pack-msi.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+          $dist = Join-Path $env:RUNNER_TEMP 'path-up-release'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $msi = @(Get-ChildItem (Join-Path $root 'Build') -Filter 'QuickLook-*.msi' -File)
+          $zip = @(Get-ChildItem (Join-Path $root 'Build') -Filter 'QuickLook-*.zip' -File)
+          if ($msi.Count -ne 1 -or $zip.Count -ne 1) { throw 'Unexpected package outputs' }
+          Copy-Item $msi[0].FullName (Join-Path $dist 'QuickLook-4.6.0-AudioPreview-1.4.3.msi')
+          Copy-Item $zip[0].FullName (Join-Path $dist 'QuickLook-4.6.0-AudioPreview-1.4.3-Portable.zip')
+          $update = Join-Path $env:RUNNER_TEMP 'path-up-update'
+          $payload = Join-Path $update 'QuickLook.Plugin\QuickLook.Plugin.VideoViewer'
+          New-Item -ItemType Directory -Path $payload -Force | Out-Null
+          foreach ($n in $names) { Copy-Item (Join-Path $plugin $n) $payload }
+          Copy-Item (Join-Path $out 'LICENSE-GPL.txt') $update
+          Copy-Item (Join-Path $out 'NAudio-LICENSE.txt') $update
+          @'
+          Unofficial update for QuickLook 4.6.0 only.
+          Exit QuickLook and its waveform worker. Back up the entire installed VideoViewer plugin directory.
+          Extract this ZIP and copy its QuickLook.Plugin folder into the existing QuickLook installation folder.
+          Restart QuickLook as a normal user.
+          Rollback: exit QuickLook and restore the backed-up plugin directory.
+          Prefer the portable package if unsure.
+          '@ | Set-Content (Join-Path $update 'README.txt') -Encoding UTF8
+          Compress-Archive -Path (Join-Path $update '*') -DestinationPath (Join-Path $dist 'QuickLook-AudioMetadata-1.4.3-Update.zip')
+          git archive --format=zip --prefix=QuickLook-4.6.0-AudioPreview-1.4.3/ -o (Join-Path $dist 'QuickLook-4.6.0-AudioPreview-1.4.3-Source.zip') HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead((Join-Path $dist 'QuickLook-4.6.0-AudioPreview-1.4.3-Portable.zip'))
+          try {
+            $entries = @($z.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
+            foreach ($n in @('QuickLook.exe','portable.lock','LICENSE-GPL.txt','NAudio-LICENSE.txt')) {
+              if ($entries -notcontains $n) { throw "Portable ZIP missing $n" }
+            }
+            foreach ($n in $names) {
+              if ($entries -notcontains "QuickLook.Plugin/QuickLook.Plugin.VideoViewer/$n") { throw "Portable ZIP missing $n" }
+            }
+          } finally { $z.Dispose() }
+          Get-ChildItem $dist -File | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content (Join-Path $dist 'SHA256SUMS.txt') -Encoding ASCII
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicklook-audio-preview-1.4.3
+          path: ${{ runner.temp }}/path-up-release/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    if: github.repository == 'zusto/QuickLook'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: quicklook-audio-preview-1.4.3
+          path: dist
+      - name: Verify package hashes
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Publish unofficial prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TARGET: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=audio-preview-v1.4.3
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite it."
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## QuickLook 4.6.0 – Enhanced Audio Preview v1.4.3
+
+          **Unofficial community prerelease by Frantisek Zustin (Path-UP s.r.o.). Not an official QL-Win release.**
+
+          - Technical audio metadata, stereo peak meters and peak hold.
+          - Interactive waveform and timestamp tooltip.
+          - Isolated waveform decoding and keyboard-accessible scrollable metadata.
+
+          ![Audio preview screenshot](https://github.com/user-attachments/assets/1a100d9a-f08e-45a9-9d2d-d9657933d5ca)
+
+          ### Downloads
+          - Portable ZIP: recommended first test. Exit existing QuickLook, extract and run QuickLook.exe.
+          - MSI: uses the original installer product identity and may replace or conflict with an existing installation. Back up or uninstall that installation first.
+          - Update ZIP: manual plugin replacement for QuickLook 4.6.0 only; follow included instructions.
+          - Source ZIP and SHA256SUMS.txt: source and integrity verification.
+
+          Windows 11 x64 recommended; .NET Framework 4.6.2 or newer. The Windows build and synthetic WAV worker smoke test passed before publication. Local v1.4.3 functionality was confirmed by the developer. Full regression, ARM64 compatibility, installer upgrade testing and network-stall testing are not established. Custom binaries are not signed by QL-Win.
+
+          Build from application commit 250c3674368ad0a8baab3572c65194bc2998f271, fetch official tag 4.6.0 from QL-Win and run Scripts/pack-build.ps1 and Scripts/pack-msi.ps1 with Visual Studio 2026 managed desktop and C++ tooling, .NET Framework 4.6.2 targeting pack, NuGet and WiX 3.14. The release tag points to the separate automation branch; build from the application commit.
+
+          Source: https://github.com/zusto/QuickLook/tree/250c3674368ad0a8baab3572c65194bc2998f271
+          Upstream PR: https://github.com/QL-Win/QuickLook/pull/2090
+          License: GPL-3.0; original and third-party notices apply. NAudio 2.2.1 is MIT licensed.
+          NOTES
+          gh release create "$tag" dist/* --target "$RELEASE_TARGET" --draft --prerelease --title "QuickLook 4.6.0 – Enhanced Audio Preview v1.4.3 (Unofficial)" --notes-file notes.md
+          gh release edit "$tag" --draft=false
